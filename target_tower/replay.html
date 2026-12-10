@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>积木塔仿真回放</title>
+<style>
+  body { margin: 28px auto; padding: 0 16px; max-width: 850px; font: 16px system-ui; color: #182839; background: #f2f5f8 }
+  canvas, svg { width: 100%; background: white; border: 1px solid #ccd6e0 }
+  canvas:not([hidden]), svg:not([hidden]) { display: block }
+  .controls { display: flex; align-items: center; gap: 14px; margin: 12px 0 }
+  [hidden] { display: none }
+  input { flex: 1; min-width: 0 }
+  button { padding: 6px 14px }
+</style>
+<h1>积木塔仿真回放</h1>
+<p id="summary"><!-- REPLAY_SUMMARY --></p>
+<div class="controls" id="controls">
+  <button id="play" type="button" disabled>播放</button>
+  <input id="timeline" type="range" disabled min="0" value="0" aria-label="回放进度">
+  <output id="time"></output>
+</div>
+<p id="fallback-message">这是目标层位置图。如果播放键为灰色，请用 Edge 或 Chrome 打开本地 HTML 文件，再按 Ctrl+F5 刷新。</p>
+<svg id="fallback" viewBox="0 0 850 510" role="img" aria-label="目标层位置图">
+  <path d="M90 455H760" stroke="#ccd6e0" stroke-width="2"/>
+  <g fill="#ff6b24"><!-- TARGET_MARKERS --></g>
+</svg>
+<canvas id="view" hidden width="850" height="510" aria-label="积木塔回放与目标偏移标记"></canvas>
+<canvas id="plan" hidden width="850" height="240" aria-label="俯视目标和实际中心轨迹"></canvas>
+<script>
+const replay = /* REPLAY_DATA */;
+const canvas = document.getElementById("view");
+const ctx = canvas.getContext("2d");
+const plan = document.getElementById("plan");
+const top = plan.getContext("2d");
+const timeline = document.getElementById("timeline");
+const play = document.getElementById("play");
+const time = document.getElementById("time");
+const last = Math.max(0, replay.frames.length - 1);
+timeline.max = last;
+play.disabled = timeline.disabled = last === 0;
+document.getElementById("summary").textContent =
+  `目标偏移 ${replay.target.join("、")} cm　｜　得分 ${replay.score.toFixed(2)}　｜　${({
+    complete: "完成", collapse: "倒塌", incomplete: "未搭满",
+    invalid_placement: "非法放置", simulation_error: "仿真失败"
+  })[replay.status] ?? replay.status}`;
+
+const colors = ["#79a8cc", "#5093bf", "#2c75a5", "#23638f", "#235176", "#193e60"];
+const faces = [[0,1,3,2],[4,6,7,5],[0,4,5,1],[2,3,7,6],[0,2,6,4],[1,5,7,3]];
+const extent = replay.frames.reduce((largest, frame) =>
+  frame.reduce((n, pose) => Math.max(n, Math.abs(pose[0]) + Math.abs(pose[1]) * 0.5), largest),
+  Math.max(0.22, ...replay.target.map(([x,y]) => (Math.abs(x) + 0.5*Math.abs(y)) / 100)));
+const scale = Math.min(920, 350 / (extent + 0.09),
+  380 / (replay.target.length * replay.height + 0.05 + 0.28 * extent));
+const project = ([x,y,z]) => [425 + scale * (x + 0.5*y), 455 - scale * (z + 0.28*y)];
+
+function corner(pose, [x,y,z]) {
+  const [px,py,pz,w,a,b,c] = pose;
+  const tx = 2*(b*z-c*y), ty = 2*(c*x-a*z), tz = 2*(a*y-b*x);
+  return [px+x+w*tx+b*tz-c*ty, py+y+w*ty+c*tx-a*tz, pz+z+w*tz+a*ty-b*tx];
+}
+
+function path(points) {
+  ctx.beginPath();
+  points.map(project).forEach(([x,y], i) => i ? ctx.lineTo(x,y) : ctx.moveTo(x,y));
+  ctx.closePath();
+}
+
+function draw(index) {
+  ctx.clearRect(0,0,850,510);
+  path([[-extent,-0.12,0],[extent,-0.12,0],[extent,0.12,0],[-extent,0.12,0]]);
+  ctx.fillStyle = "#e5edf4";
+  ctx.fill();
+  const surfaces = [];
+  (replay.frames[index] ?? []).forEach((pose, block) => {
+    const vertices = [];
+    for (const x of [-1,1]) for (const y of [-1,1]) for (const z of [-1,1]) {
+      vertices.push(corner(pose, [x*replay.widths[block]/2, y*replay.depth/2, z*replay.height/2]));
+    }
+    faces.forEach((face, side) => {
+      const points = face.map(i => vertices[i]);
+      const depth = points.reduce((sum,[x,y,z]) => sum + y - 0.5*x - 0.28*z, 0);
+      surfaces.push({points, depth, side, block});
+    });
+  });
+  surfaces.sort((a,b) => b.depth - a.depth).forEach(({points,side,block}) => {
+    path(points);
+    ctx.fillStyle = colors[block % colors.length];
+    ctx.fill();
+    ctx.fillStyle = ["#0002","#0001","#fff2","#0002","#0003","#fff3"][side];
+    ctx.fill();
+    ctx.strokeStyle = "#172638";
+    ctx.stroke();
+  });
+  replay.target.forEach(([tx,ty], i) => {
+    const [x,y] = project([tx/100, ty/100, replay.height*(i+0.5)]);
+    ctx.beginPath();
+    ctx.arc(x,y,5,0,Math.PI*2);
+    ctx.fillStyle = "#ff6b24";
+    ctx.fill();
+    ctx.strokeStyle = "white";
+    ctx.stroke();
+  });
+  ctx.fillStyle = "#a44215";
+  ctx.font = "15px system-ui";
+  ctx.fillText("橙点为各层目标中心", 16, 28);
+  drawPlan(replay.frames[index] ?? []);
+  time.value = `${(index/replay.fps).toFixed(2)} s`;
+}
+
+function drawPlan(frame) {
+  top.clearRect(0, 0, 850, 240);
+  const s = Math.min(1500, 86 / extent);
+  top.strokeStyle = "#ccd6e0";
+  top.beginPath();
+  top.moveTo(320, 128); top.lineTo(530, 128);
+  top.moveTo(425, 38); top.lineTo(425, 218);
+  top.stroke();
+  function trace(points, color) {
+    const pixels = points.map(([x,y]) => [425+x*s, 128-y*s]);
+    top.strokeStyle = top.fillStyle = color;
+    top.beginPath();
+    pixels.forEach(([x,y],i) => i ? top.lineTo(x,y) : top.moveTo(x,y));
+    top.stroke();
+    pixels.forEach(([x,y],i) => {
+      top.beginPath(); top.arc(x,y,4,0,Math.PI*2); top.fill();
+      top.fillText(String(i+1),x+6,y-6);
+    });
+  }
+  top.font = "14px system-ui";
+  top.fillStyle = "#182839";
+  top.fillText("俯视 · 橙色目标 / 蓝色实际",16,24);
+  top.fillText("+x",533,132); top.fillText("+y",431,42);
+  trace(replay.target.map(([x,y]) => [x/100,y/100]), "#db5918");
+  trace(frame, "#23638f");
+}
+
+let start;
+let animation = null;
+function pause() {
+  if (animation !== null) cancelAnimationFrame(animation);
+  animation = null;
+  play.textContent = "播放";
+}
+function tick(now) {
+  start ??= now - Number(timeline.value) * 1000 / replay.fps;
+  timeline.value = Math.min(last, Math.floor((now-start)*replay.fps/1000));
+  draw(Number(timeline.value));
+  if (Number(timeline.value) === last) pause();
+  else animation = requestAnimationFrame(tick);
+}
+play.onclick = () => {
+  if (animation !== null) return pause();
+  if (Number(timeline.value) === last) timeline.value = 0;
+  start = undefined;
+  play.textContent = "暂停";
+  animation = requestAnimationFrame(tick);
+};
+timeline.oninput = () => {
+  pause();
+  draw(Number(timeline.value));
+};
+draw(0);
+canvas.hidden = false;
+plan.hidden = false;
+document.getElementById("fallback").setAttribute("hidden", "");
+document.getElementById("fallback-message").hidden = true;
+</script>
+</html>
